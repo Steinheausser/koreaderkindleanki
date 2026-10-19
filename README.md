@@ -146,5 +146,20 @@ to re-run, for example after reinstalling KOReader. It assumes KOReader is launc
 
 Use it at your own risk: it changes how a system service behaves on a jailbroken device.
 
+## Bonus: book-cover sleep screen on ad-supported Kindles
+On Kindles with Special Offers, KOReader leaves the sleep screen to Amazon, so you get ads instead of your
+book. [`kindle-sleep-cover/`](kindle-sleep-cover) holds two KOReader user patches that fix this.
+
+How it works:
+- `1-kindle-no-ad-screensaver.lua` unloads the stock `ad_screensaver` module before KOReader checks for it.
+  KOReader then draws its own sleep screen. The module stays unloaded until the Kindle reboots, so the stock
+  UI shows no ads in the meantime either. The patch also pauses the stock window manager again on every
+  start, so its time/battery bar can't pop up over KOReader after a "Restart KOReader".
+- `2-kindle-sleep-cover-default.lua` sets the sleep screen to the book cover once, with the "Sleeping"
+  message at the bottom. Later choices under Settings → Screen → Sleep screen are left alone.
+
+To install them, copy both files to `/mnt/us/koreader/patches/` and restart KOReader. To remove all ads,
+including after a reboot, remove Special Offers from the device in your Amazon account instead.
+
 ## License
 MathJax (`addon/kindle_review/vendor/`) is Apache-2.0; see its license file.
