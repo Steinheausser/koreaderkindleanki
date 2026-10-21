@@ -141,7 +141,7 @@ for fi, folder in ipairs(folders) do
     check(#bts == 1 and bts[1].text == "Show answer", "question state: only Show answer")
     local bh = bts[1]:getSize().h
     print(string.format("button height %d px = %.1f mm", bh, bh / 300 * 25.4))
-    check(bh >= 7 * 300 / 25.4 - 2, "Show answer button >= ~7 mm tall")
+    check(bh >= 11 * 300 / 25.4 - 2, "Show answer button >= ~11 mm tall (default height)")
 
     -- tap on the card reveals (child ScrollHtmlWidget lets single-page taps through)
     local cr = r.content_region
@@ -165,12 +165,24 @@ for fi, folder in ipairs(folders) do
     -- double tap guard: an immediate second tap on the Good button is ignored
     local answered_cid = r.current.card.cid
     local gx, gy = bts[3].dimen.x + bts[3].dimen.w / 2, bts[3].dimen.y + bts[3].dimen.h / 2
+    r.revealed_at = require("socket").gettime() -- as if just revealed (the screenshot above takes a while)
     tap(r, gx, gy)
-    check(r.current.card.cid == answered_cid and r.revealed, "tap within 0.4 s of revealing is ignored")
+    check(r.current.card.cid == answered_cid and r.revealed, "tap right after revealing is ignored")
     r.revealed_at = 0
+    -- the likely next card's question is laid out once the reveal guard is over
+    local task = r._prefetch_task
+    UIManager:unschedule(task)
+    task()
+    local next_pre = r.prefetch
+    check(next_pre ~= nil and next_pre.kind == "question", "next card's question prefetched while the answer is shown")
     local rev_before = store.rev
     tap(r, gx, gy)
+    check(store.dirty, "answer not written before the next card is painted")
+    if next_pre and r.current == next_pre.st then
+        check(r.live[1] == next_pre.live[1], "next question reused the prefetched widget")
+    end
     runTasks()
+    check(not store.dirty, "answer written after the next card was painted")
     check(store.rev == rev_before + 1, "tapping Good logged one answer")
     check(r.tally[3] == 1 and r.tally.n == 1, "tally counts Good")
     check(#store.session_entries == 1, "session has 1 entry")
@@ -258,13 +270,17 @@ if perf_folder then
     UIManager:show(r)
     UIManager:forceRePaint()
     print(string.format("perf: open reviewer + first question painted: %.0f ms (includes pack load)", ms(t)))
-    local reveal, answer, prefetch, n_split = {}, {}, {}, 0
+    local reveal, answer, prefetch, prefetch_q, n_split, n_hit = {}, {}, {}, {}, 0, 0
     for i = 1, 20 do
         t = socket.gettime(); runTasks(); table.insert(prefetch, ms(t))
         t = socket.gettime(); r:reveal(); UIManager:forceRePaint(); table.insert(reveal, ms(t))
         if r.live[2] then n_split = n_split + 1 end
-        r.revealed_at = 0
+        -- reading the answer: the reveal guard passes, then the next question is laid out
+        socket.sleep(0.35)
+        t = socket.gettime(); runTasks(); table.insert(prefetch_q, ms(t))
+        local pre = r.prefetch
         t = socket.gettime(); r:answer(i % 3 == 0 and 1 or 3); UIManager:forceRePaint(); table.insert(answer, ms(t))
+        if pre and r.live[1] == pre.live[1] then n_hit = n_hit + 1 end
         if not r.current then break end
     end
     local function stats(list)
@@ -275,7 +291,9 @@ if perf_folder then
     end
     print("perf: prefetch (background, after question painted): " .. stats(prefetch))
     print("perf: reveal -> painted (prefetched): " .. stats(reveal))
+    print("perf: next question prefetch (background, after answer painted): " .. stats(prefetch_q))
     print("perf: answer -> next question painted: " .. stats(answer))
+    print(string.format("perf: next question taken from the prefetch: %d of %d", n_hit, #answer))
     print("perf: split answer views:", n_split)
     -- every card with an <hr id=answer> rule: build (and draw) the split answer view
     local n_rule, n_built, worst = 0, 0, 0
