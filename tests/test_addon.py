@@ -137,9 +137,9 @@ class AddonTest(unittest.TestCase):
 
     def test_old_cards_files_pruned(self):
         ids = []
-        for _ in range(3):
+        for i in range(3):  # distinct applied ids, else identical packs are skipped as unchanged
             data = export.collect(self.col, days_ahead=4)
-            export.write_pack(self.col, data, self.folder, None, [])
+            export.write_pack(self.col, data, self.folder, None, ["a-%d" % i])
             pack = self.read_pack()
             ids.append(pack["cards_file"])
             self.assertEqual(self.bins(), sorted(ids[-2:]))  # current + one previous
@@ -149,9 +149,49 @@ class AddonTest(unittest.TestCase):
         for stale in ("cards-1.bin", "cards-2.bin"):  # leftovers from older runs are removed too
             open(os.path.join(self.folder, "pack", stale), "wb").close()
         data = export.collect(self.col, days_ahead=4)
-        export.write_pack(self.col, data, self.folder, None, [])
+        export.write_pack(self.col, data, self.folder, None, ["a-3"])
         pack = self.read_pack()
         self.assertEqual(self.bins(), sorted([ids[2], pack["cards_file"]]))
+
+    def test_unchanged_export_is_skipped(self):
+        data = export.collect(self.col, days_ahead=4)
+        s1 = export.write_pack(self.col, data, self.folder, None, [])
+        self.assertFalse(s1["unchanged"])
+        p1 = self.read_pack()
+        self.assertEqual(len(p1["content_hash"]), 40)
+        bins, mtime = self.bins(), os.path.getmtime(os.path.join(self.folder, "pack", "pack.json"))
+        time.sleep(0.02)
+        s2 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
+        self.assertTrue(s2["unchanged"])
+        self.assertEqual(s2["cards"], s1["cards"])
+        p2 = self.read_pack()
+        self.assertEqual((p2["pack_id"], p2["generated_at"]), (p1["pack_id"], p1["generated_at"]))
+        self.assertEqual(self.bins(), bins)
+        self.assertEqual(os.path.getmtime(os.path.join(self.folder, "pack", "pack.json")), mtime)
+        # different applied ids -> different pack
+        s3 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, ["x-1"])
+        self.assertFalse(s3["unchanged"])
+        self.assertNotEqual(self.read_pack()["pack_id"], p1["pack_id"])
+
+    def test_changed_card_rewrites_pack(self):
+        export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
+        p1 = self.read_pack()
+        cid = self.new_cid("capital of France")
+        note = self.col.get_card(cid).note()
+        note["Back"] = "Paris, France"
+        self.col.update_note(note)
+        s = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
+        self.assertFalse(s["unchanged"])
+        p2 = self.read_pack()
+        self.assertNotEqual(p2["pack_id"], p1["pack_id"])
+        self.assertNotEqual(p2["content_hash"], p1["content_hash"])
+        rec = next(r for r in p2["cards"] if r["cid"] == cid)
+        self.assertIn("Paris, France", self.card_html(p2, rec)[1])
+        # and a missing cards file forces a rewrite even if the hash matches
+        os.remove(os.path.join(self.folder, "pack", p2["cards_file"]))
+        s = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
+        self.assertFalse(s["unchanged"])
+        self.assertIn(self.read_pack()["cards_file"], self.bins())
 
     def test_ack_format_independent_of_pack_format(self):
         common.ensure_layout(self.folder)

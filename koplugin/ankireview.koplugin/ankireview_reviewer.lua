@@ -3,7 +3,9 @@ Full-screen offline reviewer: question → Show answer → Again / Hard / Good /
 
 The scheduler is built once when the pack is loaded and then updated incrementally per answer; it is only
 rebuilt (re-reading ack.json and the review logs) on undo, refresh, the learning-card wake-up timer, or when
-a new pack arrives. The answer side is rendered in the background right after the question is shown.
+a new pack arrives. While a card's question is on screen its answer side is laid out in the background, and
+while the answer is on screen, the question of the card most likely to come next; answers are written to disk
+after the next card is shown.
 ]]
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -36,9 +38,10 @@ local Screen = Device.screen
 
 local FULL_REFRESH_EVERY = 10   -- flashing refresh every N answers clears e-ink ghosting
 local QUESTION_PART_MAX = 0.35  -- answer view: share of the height for the question part above the rule
-local REVEAL_GUARD = 0.4        -- seconds: ignore rating taps right after revealing (double tap on Show answer)
+local REVEAL_GUARD = 0.3        -- seconds: ignore rating taps right after revealing (double tap on Show answer)
 
 local FONT_DEFAULT, FONT_MIN, FONT_MAX = 22, 14, 44
+local BUTTON_MM_DEFAULT, BUTTON_MM_MIN, BUTTON_MM_MAX = 11, 7, 18
 
 local EXTRA_CSS = [[
 @page { margin: 0; }
@@ -86,6 +89,31 @@ function Reviewer.showFontSizeDialog(settings, on_change)
     })
 end
 
+--- Answer button height in mm from the plugin settings.
+function Reviewer.buttonMm(settings)
+    local mm = tonumber(settings and settings.button_mm) or BUTTON_MM_DEFAULT
+    return math.max(BUTTON_MM_MIN, math.min(BUTTON_MM_MAX, mm))
+end
+
+--- Show the answer button height picker; on_change() runs after a new height was saved.
+function Reviewer.showButtonSizeDialog(settings, on_change)
+    local SpinWidget = require("ui/widget/spinwidget")
+    UIManager:show(SpinWidget:new{
+        title_text = _("Answer button height (mm)"),
+        value = Reviewer.buttonMm(settings),
+        value_min = BUTTON_MM_MIN,
+        value_max = BUTTON_MM_MAX,
+        value_step = 1,
+        value_hold_step = 3,
+        default_value = BUTTON_MM_DEFAULT,
+        callback = function(spin)
+            settings.button_mm = spin.value
+            G_reader_settings:saveSetting("ankireview", settings)
+            if on_change then on_change() end
+        end,
+    })
+end
+
 --- Split Anki answer HTML at its `<hr id=answer>` rule: returns question part, answer part
 --- (or nil when there is no rule, or nothing visible before it).
 function Reviewer.splitAnswer(html)
@@ -119,10 +147,31 @@ function Reviewer:init()
         self.ges_events.TapReveal = { GestureRange:new{ ges = "tap", range = range } }
         self.ges_events.SwipeReveal = { GestureRange:new{ ges = "swipe", range = range } }
     end
-    local dpi = Screen:getDPI()
-    -- ~7.5 mm tall buttons
-    self.button_height = math.max(Screen:scaleBySize(40), math.floor(dpi * 7.5 / 25.4) - 2 * Size.padding.buttontable)
+    self._flush = function() self:flushAnswers() end
+    self:updateButtonHeight()
     self:reload()
+end
+
+function Reviewer:updateButtonHeight()
+    local mm = Reviewer.buttonMm(self.settings)
+    self.button_height = math.max(Screen:scaleBySize(40),
+        math.floor(Screen:getDPI() * mm / 25.4) - 2 * Size.padding.buttontable)
+end
+
+--- Write answers recorded since the last flush; complain (once per failure streak) if that fails.
+function Reviewer:flushAnswers()
+    local ok, err = self.store:flush()
+    if ok then
+        self.flush_failed = false
+    elseif not self.flush_failed then
+        self.flush_failed = true
+        logger.err("ankireview: cannot save answers:", err)
+        local InfoMessage = require("ui/widget/infomessage")
+        UIManager:show(InfoMessage:new{
+            text = T(_("Could not save your answers: %1\n\nSaving is tried again after each answer."), tostring(err)),
+        })
+    end
+    return ok
 end
 
 ------------------------------------------------------------------------------------------------------------
@@ -154,10 +203,9 @@ function Reviewer:reload(undone_cid)
     self:showNext(undone_cid)
 end
 
---- Pick the card to show (no disk access) and render it.
+--- Pick the card to show (no disk access) and render it (render() uses or frees any prefetched card).
 function Reviewer:showNext(undone_cid)
     UIManager:unschedule(self._wake)
-    self:dropPrefetch()
     local now = socket.gettime()
     local st, q = self.sched:queue(now, self.did)
     if undone_cid then
@@ -197,19 +245,16 @@ function Reviewer:answer(rating)
     if not st or not self.revealed then return end
     local now = socket.gettime()
     if self.revealed_at and now - self.revealed_at < REVEAL_GUARD then return end
-    local entry, err = self.store:append{
+    local entry = self.store:append{
         cid = st.card.cid,
         rating = rating,
         answered_at_ms = math.floor(now * 1000),
         taken_ms = math.floor((now - (self.shown_at or now)) * 1000),
         pack_id = self.pack.pack_id,
     }
-    if not entry then
-        logger.err("ankireview: cannot save answer:", err)
-        local InfoMessage = require("ui/widget/infomessage")
-        UIManager:show(InfoMessage:new{ text = T(_("Could not save your answer: %1"), tostring(err)) })
-        return
-    end
+    -- written once the next card is on screen (the button repaints right after this callback); extra
+    -- flushes are no-ops
+    UIManager:tickAfterNext(self._flush)
     self.tally[rating] = self.tally[rating] + 1
     self.tally.n = self.tally.n + 1
     self.tally.ms = self.tally.ms + entry.taken_ms
@@ -434,6 +479,17 @@ function Reviewer:openMenu()
                 end,
             }},
             {{
+                text = T(_("Answer button height: %1 mm"), Reviewer.buttonMm(self.settings)),
+                callback = function()
+                    UIManager:close(dialog)
+                    Reviewer.showButtonSizeDialog(self.settings, function()
+                        self:updateButtonHeight()
+                        self:dropPrefetch()
+                        self:render("partial")
+                    end)
+                end,
+            }},
+            {{
                 text = _("Refresh"),
                 callback = function()
                     UIManager:close(dialog)
@@ -470,19 +526,17 @@ function Reviewer:render(refresh, partial_region)
     local content_h = h - tb_h - buttons:getSize().h - 2 * pad
     local old_live = self.live
     local content, live
-    if self.current and self.revealed then
-        local p = self.prefetch
-        if p and p.st == self.current and p.w == content_w and p.h == content_h
-                and p.font == Reviewer.fontSize(self.settings) then
+    if self.current then
+        local p = self:takePrefetch(self.revealed and "answer" or "question", self.current, content_w, content_h)
+        if p then
             content, live = p.widget, p.live
-            self.prefetch = nil
-        else
-            self:dropPrefetch()
+        elseif self.revealed then
             content, live = self:answerContent(self.current, content_w, content_h)
+        else
+            content, live = self:questionContent(self.current, content_w, content_h)
         end
-    elseif self.current then
-        content, live = self:questionContent(self.current, content_w, content_h)
     else
+        self:dropPrefetch()
         content, live = self:doneContent(content_w, content_h), {}
     end
     for _, old in ipairs(old_live) do
@@ -506,28 +560,62 @@ function Reviewer:render(refresh, partial_region)
     }
     local region = partial_region and Geom:new{ x = 0, y = tb_h, w = w, h = h - tb_h } or self.dimen
     UIManager:setDirty(self, function() return refresh or "partial", region end)
-    if self.current and not self.revealed then self:schedulePrefetch() end
+    if self.current then self:schedulePrefetch() end
 end
 
 ------------------------------------------------------------------------------------------------------------
--- Answer-side prefetch: laid out and drawn right after the question is on screen, so revealing is instant.
+-- Prefetch, laid out and drawn while the user reads: the answer side right after the question is on screen
+-- (so revealing is instant), and the next card's question once the answer is on screen (so rating is).
+
+--- The card most likely to follow the current one: the queue without it. Wrong when the answer changes what
+--- comes next (a learning step due at once, a buried sibling, a daily limit reached); render() then lays out
+--- the actual card.
+function Reviewer:predictNext()
+    local st = self.current
+    local done = st.done
+    st.done = true
+    local nxt = self.sched:queue(socket.gettime(), self.did)
+    st.done = done
+    return nxt
+end
 
 function Reviewer:schedulePrefetch()
     self:dropPrefetch()
-    local st = self.current
+    local st, revealed = self.current, self.revealed
     self._prefetch_task = function()
         self._prefetch_task, self._prefetch_wrapper = nil, nil
-        if self.closed or self.current ~= st or self.revealed then return end
-        local ok, widget, live = pcall(self.answerContent, self, st, self.content_w, self.content_h)
+        if self.closed or self.current ~= st or self.revealed ~= revealed then return end
+        local kind, target, build = "answer", st, self.answerContent
+        if revealed then
+            kind, target, build = "question", self:predictNext(), self.questionContent
+            if not target then return end
+        end
+        local ok, widget, live = pcall(build, self, target, self.content_w, self.content_h)
         if not ok then
             logger.warn("ankireview: prefetch failed:", widget)
             return
         end
         for _, sw in ipairs(live) do sw.htmlbox_widget:_render() end -- draw page 1 now too
-        self.prefetch = { st = st, w = self.content_w, h = self.content_h, font = Reviewer.fontSize(self.settings),
-                          widget = widget, live = live }
+        self.prefetch = { kind = kind, st = target, w = self.content_w, h = self.content_h,
+                          font = Reviewer.fontSize(self.settings), widget = widget, live = live }
     end
-    self._prefetch_wrapper = UIManager:tickAfterNext(self._prefetch_task)
+    if revealed then
+        -- not before the reveal guard is over: a rating tap then isn't held up by the layout
+        UIManager:scheduleIn(REVEAL_GUARD, self._prefetch_task)
+    else
+        self._prefetch_wrapper = UIManager:tickAfterNext(self._prefetch_task)
+    end
+end
+
+--- The prefetched widget if it is `kind` ("answer"/"question") of `st` at this size; any other is freed.
+function Reviewer:takePrefetch(kind, st, w, h)
+    local p = self.prefetch
+    self.prefetch = nil
+    if not p then return nil end
+    if p.kind == kind and p.st == st and p.w == w and p.h == h and p.font == Reviewer.fontSize(self.settings) then
+        return p
+    end
+    for _, sw in ipairs(p.live) do freeScroll(sw) end
 end
 
 function Reviewer:dropPrefetch()
@@ -575,6 +663,7 @@ end
 
 function Reviewer:onCloseWidget()
     self.closed = true
+    if self.session_started then self:flushAnswers() end
     UIManager:unschedule(self._wake)
     self:dropPrefetch()
     for _, sw in ipairs(self.live) do freeScroll(sw) end

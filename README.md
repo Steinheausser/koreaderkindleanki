@@ -48,20 +48,44 @@ newer (MTP) Kindles keep USB file transfer working while KOReader is running.
 ## Using it
 **On the Kindle**, use the *Anki review* tab:
 - *Review all decks* or *Decks* → pick a deck. Tap the card (or *Show answer*), then Again / Hard / Good / Easy.
-  The menu icon at the top left has Undo, card font size and Refresh. Page-turn keys also work:
-  forward = show answer / Good, back = Undo.
+  The menu icon at the top left has Undo, card font size, answer button height and Refresh. Page-turn keys
+  also work: forward = show answer / Good, back = Undo.
 - Deck rows show `new · learn · review` counts; decks with nothing due are under *Finished decks*. The title
   bar warns when the cards are a day or more old.
-- *Card font size* sets the text size for cards (images and math scale with it).
-- *Sync with PC* starts KOReader's Syncthing if needed and syncs with the PC (Wi-Fi must be on).
+- *Card font size* sets the text size for cards (images and math scale with it). *Answer button height* sets
+  the height of the buttons in mm (default 11).
+- *Sync with PC* turns on Wi-Fi and starts KOReader's Syncthing if needed. It then shows each step: finding
+  the PC, sending your answers, and receiving cards. If answers went to the PC, it waits up to a minute for
+  Anki there to apply them and send fresh cards. It ends with a summary and a *Review now* button. Tap the
+  message to hide it; syncing carries on in the background.
+- *Speed up Syncthing on this Kindle* changes a few Syncthing settings on the Kindle, after asking first
+  (see [Sync speed](#sync-speed)).
 - *Status* shows how old the cards are and how many answers haven't reached Anki yet.
 - *Exchange folder* lets you pick a different folder than `/mnt/us/anki-kindle`.
 
 **On the PC**, just run Anki.
-- The add-on runs when your profile opens, after every sync, and every 10 minutes.
-- *Tools → Kindle review: import & export now* forces a run.
-- A tooltip reports how many answers were applied or skipped. After applying answers it starts a normal
-  AnkiWeb sync.
+- The add-on runs when your profile opens, after every sync, and every 10 minutes. It also runs a few seconds
+  after new answers arrive from the Kindle (`watch_reviews`), so the Kindle's *Sync with PC* gets fresh cards
+  in the same sync.
+- *Tools → Kindle review: apply answers & update cards now* forces a run.
+- A tooltip such as *Kindle: 12 answers applied in Anki · 340 cards sent to the Kindle* appears when answers
+  were applied or skipped (and after manual runs). After applying answers it starts a normal AnkiWeb sync.
+
+### Sync speed
+A sync moves little data (answers are a few KB, and the pack is only rewritten when its cards changed). Most of
+the waiting comes from Syncthing's timers, which these changes cut down:
+- **On the PC**, the add-on asks the PC's Syncthing to rescan right after writing, so Syncthing sends at once
+  instead of after its ~10 s file-watcher delay. It finds Syncthing's `config.xml` in the usual places; set
+  `syncthing_config` if yours is elsewhere (e.g. SyncTrayzor).
+- **On the Kindle**, *Speed up Syncthing on this Kindle* sets:
+  - retry the PC every 10 s instead of 60 s (`reconnectionIntervalS`);
+  - send the Kindle's own changes after 1 s instead of 10 s (`fsWatcherDelayS`), and ignore permissions,
+    which the Kindle's FAT disk doesn't have (`ignorePerms`);
+  - no relays, global discovery or NAT traversal, and normal process priority. These are slow to set up and
+    cost the Kindle CPU and Wi-Fi time. The Kindle then only syncs on the same network as the PC.
+
+  After each sync it also stores the PC's current LAN address, so the next sync connects straight away
+  instead of waiting for LAN discovery. All of these settings can be changed back in Syncthing's own settings.
 
 The pack covers the next 4 days by default (`days_ahead`), so you can review offline for that long.
 What it includes:
@@ -83,7 +107,8 @@ Math (MathJax `\( \)` / `\[ \]`) is pre-rendered to SVG on the PC. Images are co
 ## How it works
 ### File formats (`"format": 2`; the plugin also reads format 1)
 - **`pack/pack.json`**, written by the PC:
-  - `pack_id`, `generated_at` (ms).
+  - `pack_id`, `generated_at` (ms), `content_hash` (the PC skips rewriting a pack whose content didn't change,
+    so Syncthing has nothing to send).
   - `today` and `day_cutoff`: Anki's day number and rollover time, so the Kindle needs no timezone.
   - `applied`: ids of Kindle answers already reflected in the pack.
   - `decks`: today's remaining and per-day limits, learning/relearning steps in seconds, bury flags.
@@ -96,7 +121,7 @@ Math (MathJax `\( \)` / `\[ \]`) is pre-rendered to SVG on the PC. Images are co
   - Math is pre-rendered to `pack/media/math-*.svg`; images are copied to `pack/media/`.
 - **`reviews/<device>-<session>.jsonl`**, written by the Kindle:
   - One answer per line: `id cid rating answered_at_ms taken_ms pack_id`.
-  - The file is rewritten atomically after every answer.
+  - The file is rewritten atomically after every answer, once the next card is on screen.
 - **`ack.json`**, written by the PC:
   - The answer ids it applied, and any it skipped, with a reason.
   - The Kindle deletes a session log once the pack reflects all of its answers.

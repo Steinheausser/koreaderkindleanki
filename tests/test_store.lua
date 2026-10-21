@@ -158,12 +158,20 @@ test("session log, counts memo, undo, cleanup", function()
     eq(total3.review, 1, "memo invalidated by undo")
     -- an old session whose answers the pack reflects gets cleaned up; the current one never
     write(folder .. "/reviews/old.jsonl", rapidjson.encode({ id = "old-1", cid = 1, rating = 3, answered_at_ms = 1 }) .. "\n")
-    s:append{ cid = 1, rating = 3, answered_at_ms = now * 1000, taken_ms = 1, pack_id = p.pack_id }
+    local e2 = s:append{ cid = 1, rating = 3, answered_at_ms = now * 1000, taken_ms = 1, pack_id = p.pack_id }
+    local log = folder .. "/reviews/" .. s.session .. ".jsonl"
+    eq(lfs.attributes(log), nil, "append alone doesn't write")
+    eq(#s:pendingEntries(p, s:loadAck()), 2, "unflushed answer still counts")
     eq(s:cleanup(p, s:loadAck()), 0, "old answer not applied yet: kept")
     p.applied = { "old-1" }
     eq(s:cleanup(p, s:loadAck()), 1)
     eq(lfs.attributes(folder .. "/reviews/old.jsonl"), nil)
-    assert(lfs.attributes(folder .. "/reviews/" .. s.session .. ".jsonl"), "current session kept")
+    assert(s:flush())
+    assert(s:flush(), "second flush is a no-op")
+    local other = Store.new(folder, "dev")
+    local on_disk = other:loadEntries()
+    eq(#on_disk, 1); eq(on_disk[1].id, e2.id, "flushed answer is on disk")
+    assert(lfs.attributes(log), "current session kept")
 end)
 
 os.execute("rm -rf '" .. folder .. "'")

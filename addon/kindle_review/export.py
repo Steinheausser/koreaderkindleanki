@@ -7,6 +7,7 @@ Math rendering (mathrender.MathRenderer) needs the Qt main thread and runs betwe
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -183,7 +184,10 @@ def _sync_media(src_files: dict[str, str], media_dir: str) -> int:
 
 def write_pack(col, data: PackData, folder: str, math_cache: mathrender.MathCache | None,
                applied_ids: list[str]) -> dict:
-    """Write pack/media/*, then pack/cards-<pack_id>.bin, then pack/pack.json (all atomically) into the exchange folder."""
+    """Write pack/media/*, then pack/cards-<pack_id>.bin, then pack/pack.json (all atomically) into the exchange folder.
+
+    If the pack content is identical to the existing pack.json's (content_hash), only media is synced and
+    stats["unchanged"] is True: Syncthing then has nothing new to send to the Kindle."""
     common.ensure_layout(folder)
     used_math: set[str] = set()
     if math_cache is not None:
@@ -200,6 +204,13 @@ def write_pack(col, data: PackData, folder: str, math_cache: mathrender.MathCach
     copied = _sync_media(files, media_dir)
 
     pack_dir = os.path.join(folder, common.PACK_DIR)
+    content_hash = _content_hash(data, applied_ids)
+    old = common.read_json(os.path.join(pack_dir, common.PACK_FILE), None)
+    if (isinstance(old, dict) and old.get("content_hash") == content_hash
+            and os.path.isfile(os.path.join(pack_dir, str(old.get("cards_file") or "")))):
+        return {"cards": len(data.cards), "media_copied": copied, "media_total": len(files),
+                "unchanged": True, "pack_id": old.get("pack_id")}
+
     now_ms = int(time.time() * 1000)
     while os.path.exists(os.path.join(pack_dir, _cards_name(str(now_ms)))):  # same-millisecond rewrite
         now_ms += 1
@@ -223,6 +234,7 @@ def write_pack(col, data: PackData, folder: str, math_cache: mathrender.MathCach
         "format": common.FORMAT,
         "pack_id": pack_id,
         "generated_at": now_ms,
+        "content_hash": content_hash,
         "today": data.today,
         "day_cutoff": data.day_cutoff,
         "applied": applied_ids,
@@ -233,7 +245,17 @@ def write_pack(col, data: PackData, folder: str, math_cache: mathrender.MathCach
     }
     common.atomic_write_json(os.path.join(pack_dir, common.PACK_FILE), pack)
     _prune_cards_files(pack_dir, cards_name)
-    return {"cards": len(data.cards), "media_copied": copied, "media_total": len(files)}
+    return {"cards": len(data.cards), "media_copied": copied, "media_total": len(files),
+            "unchanged": False, "pack_id": pack_id}
+
+
+def _content_hash(data: PackData, applied_ids: list[str]) -> str:
+    """SHA-1 over everything that defines the pack except pack_id/generated_at (cards with their final q/a HTML)."""
+    canon = json.dumps({
+        "format": common.FORMAT, "today": data.today, "day_cutoff": data.day_cutoff, "applied": applied_ids,
+        "decks": data.decks, "css": data.css, "cards": data.cards,
+    }, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha1(canon.encode("utf-8")).hexdigest()
 
 
 def _cards_name(pack_id: str) -> str:

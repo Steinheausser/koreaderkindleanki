@@ -161,15 +161,25 @@ end
 
 --- All answers recorded on this device: list of entries, and {file = {entries}}.
 --- Cached until this store writes or deletes a log (or the reviews folder changes).
+--- The current session comes from memory, so answers not yet flushed to disk are included.
 function Store:loadEntries()
     local dir_mtime = lfs.attributes(self.reviews_dir, "modification")
     if self._entries and self._entries_rev == self.rev and self._entries_mtime == dir_mtime then
         return self._entries, self._entries_by_file
     end
     local all, by_file = {}, {}
+    local session_file = self.session and self.session .. ".jsonl"
+    if session_file then
+        local list = {}
+        for _, e in ipairs(self.session_entries) do
+            table.insert(list, e)
+            table.insert(all, e)
+        end
+        by_file[session_file] = list
+    end
     if lfs.attributes(self.reviews_dir, "mode") == "directory" then
         for name in lfs.dir(self.reviews_dir) do
-            if name:match("%.jsonl$") then
+            if name:match("%.jsonl$") and name ~= session_file then
                 local data = readFile(self.reviews_dir .. "/" .. name) or ""
                 local list = {}
                 for line in data:gmatch("[^\n]+") do
@@ -218,29 +228,36 @@ function Store:startSession()
     self.session = string.format("%s-%s", self.device_id, os.date("!%Y%m%dT%H%M%S"))
     self.session_entries = {}
     self.seq = 0
+    self.dirty = false
 end
 
-function Store:_writeSession()
-    self.rev = self.rev + 1
+--- Write this session's answers to disk if they changed since the last flush. Returns true, or nil + error
+--- (the answers stay in memory and the next flush tries again).
+function Store:flush()
+    if not self.dirty then return true end
     local lines = {}
     for _, e in ipairs(self.session_entries) do table.insert(lines, rapidjson.encode(e)) end
     local path = self.reviews_dir .. "/" .. self.session .. ".jsonl"
+    local ok, err
     if #lines == 0 then
         os.remove(path)
-        return true
+        ok = true
+    else
+        ok, err = atomicWrite(path, table.concat(lines, "\n") .. "\n")
     end
-    return atomicWrite(path, table.concat(lines, "\n") .. "\n")
+    if not ok then return nil, err end
+    self.dirty = false
+    return true
 end
 
+--- Record an answer in memory; flush() puts it on disk (the reviewer does that once the next card is shown,
+--- so the fsync'd write isn't between the tap and the next card).
 function Store:append(entry)
     self.seq = self.seq + 1
     entry.id = string.format("%s-%d", self.session, self.seq)
     table.insert(self.session_entries, entry)
-    local ok, err = self:_writeSession()
-    if not ok then
-        table.remove(self.session_entries)
-        return nil, err
-    end
+    self.rev = self.rev + 1
+    self.dirty = true
     return entry
 end
 
@@ -258,7 +275,9 @@ end
 function Store:undo()
     local last = self.session_entries and table.remove(self.session_entries)
     if not last then return nil end
-    self:_writeSession()
+    self.rev = self.rev + 1
+    self.dirty = true
+    self:flush()
     return last
 end
 

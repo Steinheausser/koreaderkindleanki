@@ -40,6 +40,29 @@ def read_json(path: str, default=None):
         return default
 
 
+def snapshot_reviews(folder: str) -> dict[str, tuple[int, int]]:
+    """{name: (size, mtime_ns)} of the Kindle's *.jsonl review logs in <folder>/reviews."""
+    out: dict[str, tuple[int, int]] = {}
+    rdir = os.path.join(folder, REVIEWS_DIR)
+    try:
+        names = os.listdir(rdir)
+    except OSError:
+        return out
+    for name in names:
+        if name.endswith(".jsonl"):
+            try:
+                st = os.stat(os.path.join(rdir, name))
+            except OSError:
+                continue
+            out[name] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def reviews_changed(prev: dict, cur: dict) -> bool:
+    """True if a log is new or modified; deletions alone don't count (the Kindle prunes logs Anki already applied)."""
+    return any(prev.get(name) != sig for name, sig in cur.items())
+
+
 def ensure_layout(folder: str) -> None:
     os.makedirs(os.path.join(folder, PACK_DIR, MEDIA_DIR), exist_ok=True)
     os.makedirs(os.path.join(folder, REVIEWS_DIR), exist_ok=True)

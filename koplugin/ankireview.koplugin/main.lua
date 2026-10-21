@@ -164,6 +164,20 @@ end
 
 -- Talk to the Syncthing instance run by KOReader's Syncthing plugin (REST API on this device).
 local SYNC_FOLDER_ID = "anki-kindle"
+local SYNC_POLL = 2          -- seconds between status checks while syncing
+local SYNC_START_MAX = 40    -- seconds to wait for Syncthing's API after starting it
+local SYNC_FIND_PC_MAX = 90  -- seconds to look for the PC before giving up
+local SYNC_ANKI_MAX = 60     -- seconds to wait, once answers are on the PC, for Anki to apply them and send cards
+
+-- "Speed up Syncthing": settings for a Kindle syncing with a PC on the same network. Retry the PC often, notice
+-- our own changes within a second, skip relays / global discovery / NAT traversal (slow to set up, and they cost
+-- the Kindle CPU and Wi-Fi time), don't run at low priority, and no permission bits (the Kindle's disk is FAT).
+-- After each sync, the PC's address is also remembered so the next one connects straight away.
+local FAST_OPTIONS = {
+    reconnectionIntervalS = 10, relaysEnabled = false, globalAnnounceEnabled = false, natEnabled = false,
+    setLowPriority = false,
+}
+local FAST_FOLDER = { fsWatcherEnabled = true, fsWatcherDelayS = 1, ignorePerms = true }
 
 local function syncthingApi()
     local DataStorage = require("datastorage")
@@ -178,34 +192,70 @@ local function syncthingApi()
     return { base = "http://127.0.0.1:" .. port, key = key }
 end
 
-local function syncthingRequest(api, method, path)
+--- One REST call; `body` (a table) is sent as JSON. Returns the decoded reply ({} if empty), or nil + HTTP code
+--- (or socket error such as "timeout" / "connection refused").
+local function syncthingRequest(api, method, path, body)
     local http = require("socket.http")
     local ltn12 = require("ltn12")
     local rapidjson = require("rapidjson")
     local socketutil = require("socketutil")
-    local body = {}
-    socketutil:set_timeout(3, 6)
-    local _ok, code = http.request{
+    local out = {}
+    local req = {
         url = api.base .. path,
         method = method,
         headers = { ["X-API-Key"] = api.key },
-        sink = ltn12.sink.table(body),
+        sink = ltn12.sink.table(out),
     }
+    if body then
+        local data = rapidjson.encode(body)
+        req.source = ltn12.source.string(data)
+        req.headers["Content-Type"] = "application/json"
+        req.headers["Content-Length"] = tostring(#data)
+    end
+    socketutil:set_timeout(3, 6)
+    local _ok, code = http.request(req)
     socketutil:reset_timeout()
     if code ~= 200 then return nil, code end
-    local text = table.concat(body)
+    local text = table.concat(out)
     if text == "" then return {} end
     local ok, data = pcall(rapidjson.decode, text)
     return ok and data or {}
 end
 
-function AnkiReview:syncNow()
-    local api, err = syncthingApi()
-    if not api then
-        UIManager:show(InfoMessage:new{ text = err })
-        return
+--- IDs of the devices (other than this Kindle) the exchange folder is shared with, or nil + HTTP code
+--- (404: no such folder).
+local function folderPeers(api)
+    local folder, code = syncthingRequest(api, "GET", "/rest/config/folders/" .. SYNC_FOLDER_ID)
+    if not folder then return nil, code end
+    local me = (syncthingRequest(api, "GET", "/rest/system/status") or {}).myID
+    local peers = {}
+    for _i, d in ipairs(folder.devices or {}) do
+        if d.deviceID and d.deviceID ~= me then table.insert(peers, d.deviceID) end
     end
-    -- Start Syncthing through its own plugin if it isn't running (it doesn't autostart by default).
+    return peers
+end
+
+--- Store the connected PC's current IPv4 address in its device entry (ahead of "dynamic"), so Syncthing dials it
+--- at once next time instead of waiting for LAN discovery. Replaces any fixed IPv4 address it had.
+local function rememberAddress(api, device_id, conn)
+    local ip, port = (conn.address or ""):match("^(%d+%.%d+%.%d+%.%d+):(%d+)$")
+    if not ip then return false end
+    -- when the PC dialed us, the port is its outgoing one: assume Syncthing's default listen port then
+    if not (conn.type or ""):find("client", 1, true) then port = "22000" end
+    local addr = "tcp://" .. ip .. ":" .. port
+    local dev = syncthingRequest(api, "GET", "/rest/config/devices/" .. device_id)
+    if not dev then return false end
+    local addrs, dynamic = { addr }, false
+    for _i, a in ipairs(dev.addresses or {}) do
+        if a == "dynamic" then dynamic = true end
+        if not a:match("^tcp4?://%d+%.%d+%.%d+%.%d+") then table.insert(addrs, a) end
+    end
+    if not dynamic then table.insert(addrs, "dynamic") end
+    if (dev.addresses or {})[1] == addr and #addrs == #(dev.addresses or {}) then return true end
+    return syncthingRequest(api, "PATCH", "/rest/config/devices/" .. device_id, { addresses = addrs }) ~= nil
+end
+
+function AnkiReview:startSyncthing()
     -- KOReader registers plugins under their folder name (syncthing.koplugin -> self.ui.syncthing).
     local st_plugin = self.ui.syncthing
     if st_plugin and st_plugin.isRunning and st_plugin.start then
@@ -216,81 +266,258 @@ function AnkiReview:syncNow()
     else
         logger.warn("ankireview: Syncthing plugin not found; cannot start it")
     end
-    local attempts = 0
-    local waiting_msg
-    local function closeWaiting()
-        if waiting_msg then
-            UIManager:close(waiting_msg)
-            waiting_msg = nil
-        end
-    end
-    local function scan()
-        attempts = attempts + 1
-        local ok, code = syncthingRequest(api, "POST", "/rest/db/scan?folder=" .. SYNC_FOLDER_ID)
-        if ok then
-            closeWaiting()
-            UIManager:show(InfoMessage:new{ text = _("Syncing with your PC…"), timeout = 4 })
-            UIManager:scheduleIn(5, function() self:reportSync(api) end)
-        elseif code == 404 then
-            closeWaiting()
-            UIManager:show(InfoMessage:new{ text = T(_("Syncthing has no '%1' folder."), SYNC_FOLDER_ID) })
-        elseif attempts < 15 then
-            if not waiting_msg then
-                -- Syncthing takes a few seconds to bring its API up; stays up until it answers or we give up
-                waiting_msg = InfoMessage:new{
-                    text = _("Starting Syncthing…"),
-                    dismiss_callback = function() waiting_msg = nil end,
-                }
-                UIManager:show(waiting_msg)
-            end
-            UIManager:scheduleIn(2, scan)
-        else
-            closeWaiting()
-            logger.warn("ankireview: Syncthing API not answering after", attempts, "attempts:", code)
-            UIManager:show(InfoMessage:new{
-                text = _("Syncthing isn't responding. Start it from KOReader's Syncthing menu, then try again."),
-            })
-        end
-    end
-    scan()
 end
 
-function AnkiReview:reportSync(api)
-    local status = syncthingRequest(api, "GET", "/rest/db/status?folder=" .. SYNC_FOLDER_ID) or {}
-    local conns = syncthingRequest(api, "GET", "/rest/system/connections") or {}
-    local connected = false
-    for _id, c in pairs(conns.connections or {}) do
-        if c.connected then connected = true end
+--- Start Syncthing if needed (it doesn't autostart by default) and call fn() once its API answers.
+--- `progress(text)` shows what is going on; `fail(lines)` explains why it never answered.
+function AnkiReview:withSyncthing(api, progress, fail, fn)
+    self:startSyncthing()
+    local started = socket.gettime()
+    local function try()
+        if syncthingRequest(api, "GET", "/rest/system/ping") then return fn() end
+        if socket.gettime() - started > SYNC_START_MAX then
+            logger.warn("ankireview: Syncthing API not answering")
+            return fail{ _("Syncthing isn't responding."), "",
+                         _("Start it from KOReader's Tools → Syncthing menu, then try again.") }
+        end
+        if progress(_("Starting Syncthing on the Kindle…")) ~= false then UIManager:scheduleIn(SYNC_POLL, try) end
     end
-    local lines = {}
-    table.insert(lines, connected and _("PC connected.")
-        or _("PC not reachable yet: is it on, on the same network, with Syncthing running? (It can take a minute after starting.)"))
-    if (tonumber(status.needFiles) or 0) > 0 then
-        table.insert(lines, T(_("Still receiving %1 files from the PC…"), status.needFiles))
+    try()
+end
+
+local function noFolderText()
+    return { T(_("This Kindle's Syncthing has no folder with the ID '%1'."), SYNC_FOLDER_ID), "",
+             _("In Syncthing, accept the folder your PC shares (its folder ID must be anki-kindle), then try again.") }
+end
+
+--- "Sync with PC": one message that follows the sync step by step (start Syncthing, find the PC, send answers,
+--- receive cards) until both sides have the same files. If answers went to the PC, it then waits a while for Anki
+--- there to apply them and send fresh cards, and ends with a summary.
+function AnkiReview:syncNow()
+    local api, err = syncthingApi()
+    if not api then
+        UIManager:show(InfoMessage:new{
+            text = err .. "\n\n" .. _("Set up KOReader's Syncthing plugin (Tools → Syncthing) and pair it with your PC first."),
+        })
+        return
     end
+    if self.sync then self.sync.stop() end
     local store = self:getStore()
-    local pack = store:loadPack()
-    if pack then
-        local waiting = #store:pendingEntries(pack, store:loadAck())
-        table.insert(lines, waiting > 0
-            and T(_("%1 answers waiting for Anki on the PC (open Anki to apply them)."), waiting)
-            or _("No answers waiting for Anki (as of the last sync)."))
-        table.insert(lines, T(_("Cards from %1."), os.date("%Y-%m-%d %H:%M", math.floor(pack.generated_at / 1000))))
+    local function pending()
+        local pack = store:loadPack()
+        return pack and #store:pendingEntries(pack, store:loadAck()) or 0
+    end
+    local sync = { started = socket.gettime(), answers = pending() }
+    self.sync = sync
+
+    function sync.stop()
+        sync.stopped = true
+        UIManager:unschedule(sync.poll)
+        if sync.msg then
+            sync.msg.dismiss_callback = nil
+            UIManager:close(sync.msg)
+            sync.msg = nil
+        end
+        if self.sync == sync then self.sync = nil end
+    end
+    -- Replace the progress message (only when its text changes: every redraw is an e-ink refresh).
+    -- Returns false once the user has closed it: Syncthing keeps syncing, we just stop following it.
+    local function show(text)
+        if sync.stopped then return false end
+        if text == sync.text then return true end
+        sync.text = text
+        local old = sync.msg
+        sync.msg = InfoMessage:new{
+            text = text .. "\n\n" .. _("(Tap to hide: syncing carries on in the background.)"),
+            dismiss_callback = function()
+                sync.msg = nil
+                sync.stop()
+            end,
+        }
+        if old then
+            old.dismiss_callback = nil
+            UIManager:close(old)
+        end
+        UIManager:show(sync.msg)
+        return true
+    end
+    local function fail(lines)
+        sync.stop()
+        UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+    end
+    local function again()
+        UIManager:scheduleIn(SYNC_POLL, sync.poll)
+    end
+
+    local peers, delivered_at
+    local function elapsed() return socket.gettime() - sync.started end
+    function sync.poll()
+        if sync.stopped then return end
+        -- the PC connected?
+        local conns = (syncthingRequest(api, "GET", "/rest/system/connections") or {}).connections or {}
+        local pc
+        for _i, id in ipairs(peers) do
+            if conns[id] and conns[id].connected then pc = id end
+        end
+        if not pc then
+            if elapsed() > SYNC_FIND_PC_MAX then
+                return fail{
+                    _("Couldn't reach your PC."), "",
+                    _("Check that:"),
+                    _("• the PC is on and Syncthing is running there"),
+                    _("• the PC and the Kindle are on the same Wi-Fi network"),
+                    _("• this Kindle is paired with the PC in Syncthing"), "",
+                    _("Your answers are safe on the Kindle; sync again later."),
+                }
+            end
+            local text = _("Looking for your PC…")
+            if elapsed() > 20 then
+                text = text .. "\n\n" .. _("Is the PC on, on the same Wi-Fi, with Syncthing running?")
+            end
+            if show(text) then again() end
+            return
+        end
+        if sync.tuned == nil then
+            sync.tuned = self.settings.syncthing_tuned and rememberAddress(api, pc, conns[pc]) or false
+        end
+        -- files still moving?
+        local status = syncthingRequest(api, "GET", "/rest/db/status?folder=" .. SYNC_FOLDER_ID) or {}
+        local remote = syncthingRequest(api, "GET",
+            "/rest/db/completion?folder=" .. SYNC_FOLDER_ID .. "&device=" .. pc) or {}
+        local need, global = tonumber(status.needBytes) or 0, tonumber(status.globalBytes) or 0
+        local sent = tonumber(remote.completion) or 100
+        local text
+        if (tonumber(status.needFiles) or 0) > 0 or need > 0 then
+            local pct = global > 0 and math.floor(math.max(0, 1 - need / global) * 10) * 10 or 0
+            text = T(_("Receiving cards from your PC… %1%"), pct)
+        elseif sent < 100 then
+            text = T(_("Sending your answers to the PC… %1%"), math.floor(sent / 10) * 10)
+        elseif status.state and status.state ~= "idle" then
+            text = _("Connected to your PC. Checking for changes…")
+        end
+        if text then
+            if show(text) then again() end
+            return
+        end
+        -- in sync: answers still waiting for Anki?
+        local waiting = pending()
+        if waiting > 0 then
+            delivered_at = delivered_at or socket.gettime()
+            if socket.gettime() - delivered_at < SYNC_ANKI_MAX then
+                local t = T(N_("Your answer is on the PC.", "Your %1 answers are on the PC.", waiting), waiting)
+                    .. "\n" .. _("Waiting for Anki there to apply them and send fresh cards…")
+                    .. "\n\n" .. _("(This needs Anki open on the PC.)")
+                if show(t) then again() end
+                return
+            end
+        end
+        sync.stop()
+        self:showSyncSummary(sync.answers, waiting)
+    end
+
+    self:withSyncthing(api, show, fail, function()
+        if sync.stopped then return end
+        local code
+        peers, code = folderPeers(api)
+        if not peers then
+            if code == 404 then return fail(noFolderText()) end
+            peers = {}
+        end
+        -- Look at our folder now instead of waiting for the file watcher. Syncthing answers when the scan is
+        -- done; a timeout just means it is still scanning.
+        if not show(_("Checking the Kindle's files…")) then return end
+        syncthingRequest(api, "POST", "/rest/db/scan?folder=" .. SYNC_FOLDER_ID)
+        sync.poll()
+    end)
+end
+
+--- End of "Sync with PC": what reached Anki, and the cards now on the Kindle.
+function AnkiReview:showSyncSummary(answers_before, waiting)
+    local Store = require("ankireview_store")
+    local store = self:getStore()
+    local lines = { _("Synced with your PC."), "" }
+    local applied = answers_before - waiting
+    if applied > 0 then
+        table.insert(lines, T(N_("1 answer applied in Anki.", "%1 answers applied in Anki.", applied), applied))
+    end
+    if waiting > 0 then
+        table.insert(lines, T(N_("1 answer is on the PC, waiting for Anki.", "%1 answers are on the PC, waiting for Anki.",
+            waiting), waiting))
+        table.insert(lines, _("Open Anki on the PC: it applies them within seconds and sends fresh cards. Sync again after that."))
+    elseif answers_before == 0 then
+        table.insert(lines, _("No answers to send."))
+    end
+    local per, total, pack = store:counts(socket.gettime())
+    if per then
+        table.insert(lines, "")
+        table.insert(lines, T(_("Cards from %1: %2 new · %3 learn · %4 review due now."),
+            os.date("%Y-%m-%d %H:%M", math.floor(pack.generated_at / 1000)), total.new, total.learn, total.review))
+        if Store.packAge(pack, socket.gettime()) >= 1 and waiting == 0 then
+            table.insert(lines, _("These cards are from an earlier day: open Anki on the PC so it sends today's cards."))
+        end
     end
     local ConfirmBox = require("ui/widget/confirmbox")
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
         icon = "notice-info",
-        ok_text = _("Check again"),
-        ok_callback = function() self:reportSync(api) end,
+        ok_text = _("Review now"),
+        ok_callback = function() self:openReviewer(nil, nil) end,
         cancel_text = _("Close"),
+    })
+end
+
+--- "Speed up Syncthing": apply FAST_OPTIONS / FAST_FOLDER to this Kindle's Syncthing, after asking.
+function AnkiReview:tuneSyncthing()
+    local api, err = syncthingApi()
+    if not api then
+        UIManager:show(InfoMessage:new{ text = err })
+        return
+    end
+    local ConfirmBox = require("ui/widget/confirmbox")
+    UIManager:show(ConfirmBox:new{
+        text = _([[Make Syncthing on this Kindle faster at syncing with your PC?
+
+• Connect to the PC's last known address straight away, and retry every 10 s instead of every 60 s
+• Send the Kindle's changes after 1 s instead of 10 s
+• Turn off relays, global discovery and NAT traversal
+
+Because of the last point, the Kindle then only syncs while it is on the same network as the PC (the usual setup). You can change these back in Syncthing's settings.]]),
+        ok_text = _("Speed up"),
+        ok_callback = function()
+            local waiting_msg
+            local function progress(text)
+                if not waiting_msg then
+                    waiting_msg = InfoMessage:new{ text = text }
+                    UIManager:show(waiting_msg)
+                end
+            end
+            local function done(lines)
+                if waiting_msg then UIManager:close(waiting_msg) end
+                UIManager:show(InfoMessage:new{ text = table.concat(lines, "\n") })
+            end
+            self:withSyncthing(api, progress, done, function()
+                local ok_opt = syncthingRequest(api, "PATCH", "/rest/config/options", FAST_OPTIONS)
+                local ok_folder, code = syncthingRequest(api, "PATCH", "/rest/config/folders/" .. SYNC_FOLDER_ID, FAST_FOLDER)
+                if code == 404 then return done(noFolderText()) end
+                if not (ok_opt and ok_folder) then
+                    return done{ _("Syncthing didn't accept the new settings."), "", _("Try again in a moment.") }
+                end
+                self.settings.syncthing_tuned = true
+                G_reader_settings:saveSetting("ankireview", self.settings)
+                if (syncthingRequest(api, "GET", "/rest/config/restart-required") or {}).requiresRestart then
+                    syncthingRequest(api, "POST", "/rest/system/restart")
+                end
+                done{ _("Syncthing on this Kindle is set up for fast syncing."), "",
+                      _("The PC's address is remembered at the end of the next sync, so later syncs connect at once.") }
+            end)
+        end,
     })
 end
 
 -- Our own tab in the top menu bar, right after Tools, in both the file browser and the reader.
 local TAB_ITEMS = { "ankireview_review_all", "ankireview_decks", "----------------------------",
-                    "ankireview_sync", "ankireview_status", "ankireview_font_size", "----------------------------",
-                    "ankireview_folder" }
+                    "ankireview_sync", "ankireview_status", "ankireview_font_size", "ankireview_button_size",
+                    "----------------------------", "ankireview_sync_tune", "ankireview_folder" }
 
 function AnkiReview:addTab()
     -- addToMainMenu runs before the menu is sorted, so the (shared, cached) order table can be extended here.
@@ -330,6 +557,9 @@ function AnkiReview:addToMainMenu(menu_items)
     }
     menu_items.ankireview_sync = {
         text = _("Sync with PC"),
+        help_text = _([[Sends your answers to the PC and fetches fresh cards, through Syncthing (Wi-Fi is turned on if needed).
+
+Anki must be open on the PC for your answers to be applied: it does that within seconds of them arriving, then sends a new set of cards, which this sync waits for.]]),
         keep_menu_open = true,
         callback = function()
             local NetworkMgr = require("ui/network/manager")
@@ -353,6 +583,25 @@ function AnkiReview:addToMainMenu(menu_items)
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end)
         end,
+    }
+    menu_items.ankireview_button_size = {
+        text_func = function()
+            local Reviewer = require("ankireview_reviewer")
+            return T(_("Answer button height: %1 mm"), Reviewer.buttonMm(self.settings))
+        end,
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            local Reviewer = require("ankireview_reviewer")
+            Reviewer.showButtonSizeDialog(self.settings, function()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end)
+        end,
+    }
+    menu_items.ankireview_sync_tune = {
+        text = _("Speed up Syncthing on this Kindle"),
+        checked_func = function() return self.settings.syncthing_tuned == true end,
+        keep_menu_open = true,
+        callback = function() self:tuneSyncthing() end,
     }
     menu_items.ankireview_folder = {
         text_func = function() return T(_("Exchange folder: %1"), self:folder()) end,

@@ -10,3 +10,10 @@ The Tools menu entry always works.
 
 **auto_interval_minutes**: how often to check for new Kindle reviews while Anki is open (0 = only on profile
 open and after syncs).
+
+**watch_reviews**: apply Kindle answers within seconds of Syncthing delivering them (watches `<folder>/reviews`),
+instead of waiting for the next interval. Waits while you review in Anki. Needs `enabled`.
+
+**syncthing_config**: optional path to Syncthing's `config.xml` (or its folder). After writing, the add-on asks the
+local Syncthing to rescan the folder so it sends at once instead of after ~10 s. Empty = look in the standard
+locations; if none is found nothing happens.
