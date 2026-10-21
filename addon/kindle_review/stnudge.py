@@ -60,7 +60,14 @@ def config_candidates(explicit: str = "") -> list[str]:
     env = os.environ
     home = os.path.expanduser("~")
     if sys.platform == "win32":
-        dirs = [os.path.join(env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local"), "Syncthing")]
+        local = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        roaming = env.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+        scoop = env.get("SCOOP") or os.path.join(home, "scoop")
+        dirs = [os.path.join(local, "Syncthing"),
+                # SyncTrayzor runs its own Syncthing with its own home: installed, or portable via Scoop
+                os.path.join(local, "SyncTrayzor", "syncthing"),
+                os.path.join(roaming, "SyncTrayzor", "syncthing"),
+                os.path.join(scoop, "persist", "synctrayzor", "data", "syncthing")]
     elif sys.platform == "darwin":
         dirs = [os.path.join(home, "Library", "Application Support", "Syncthing")]
     else:

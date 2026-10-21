@@ -75,8 +75,8 @@ newer (MTP) Kindles keep USB file transfer working while KOReader is running.
 A sync moves little data (answers are a few KB, and the pack is only rewritten when its cards changed). Most of
 the waiting comes from Syncthing's timers, which these changes cut down:
 - **On the PC**, the add-on asks the PC's Syncthing to rescan right after writing, so Syncthing sends at once
-  instead of after its ~10 s file-watcher delay. It finds Syncthing's `config.xml` in the usual places; set
-  `syncthing_config` if yours is elsewhere (e.g. SyncTrayzor).
+  instead of after its ~10 s file-watcher delay. It finds Syncthing's `config.xml` in the usual places
+  (including SyncTrayzor's, installed or via Scoop); set `syncthing_config` if yours is elsewhere.
 - **On the Kindle**, *Speed up Syncthing on this Kindle* sets:
   - retry the PC every 10 s instead of 60 s (`reconnectionIntervalS`);
   - send the Kindle's own changes after 1 s instead of 10 s (`fsWatcherDelayS`), and ignore permissions,
