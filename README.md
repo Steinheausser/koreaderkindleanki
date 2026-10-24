@@ -86,6 +86,10 @@ the waiting comes from Syncthing's timers, which these changes cut down:
 
   After each sync it also stores the PC's current LAN address, so the next sync connects straight away
   instead of waiting for LAN discovery. All of these settings can be changed back in Syncthing's own settings.
+- **Faster Syncthing binary (optional).** On 32-bit ARM Kindles, Syncthing's TLS and file hashing run in
+  generic Go code, so a large transfer keeps a CPU core busy.
+  [syncthing-arm-kindle](https://github.com/Steinheausser/syncthing-arm-kindle) builds a drop-in replacement
+  for KOReader's Syncthing with ARM crypto assembly; it roughly halves Syncthing's CPU use during a pull.
 
 The pack covers the next 4 days by default (`days_ahead`), so you can review offline for that long.
 What it includes:

@@ -2,6 +2,3 @@ __pycache__/
 *.pyc
 *.tmp
 spike/
-syncthing-arm/out/
-syncthing-arm/syncthing/
-syncthing-arm/overlay.json
