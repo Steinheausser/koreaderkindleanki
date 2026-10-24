@@ -168,6 +168,8 @@ local SYNC_POLL = 2          -- seconds between status checks while syncing
 local SYNC_START_MAX = 40    -- seconds to wait for Syncthing's API after starting it
 local SYNC_FIND_PC_MAX = 90  -- seconds to look for the PC before giving up
 local SYNC_ANKI_MAX = 60     -- seconds to wait, once answers are on the PC, for Anki to apply them and send cards
+local SYNC_STOP_POLL = 10    -- seconds between idle checks before stopping the Syncthing we started
+local SYNC_STOP_MAX = 900    -- give up stopping it (leave it running) if folders are still busy after this
 
 -- "Speed up Syncthing": settings for a Kindle syncing with a PC on the same network. Retry the PC often, notice
 -- our own changes within a second, skip relays / global discovery / NAT traversal (slow to set up, and they cost
@@ -255,6 +257,7 @@ local function rememberAddress(api, device_id, conn)
     return syncthingRequest(api, "PATCH", "/rest/config/devices/" .. device_id, { addresses = addrs }) ~= nil
 end
 
+--- Start Syncthing if it isn't running. Returns true when this call started it.
 function AnkiReview:startSyncthing()
     -- KOReader registers plugins under their folder name (syncthing.koplugin -> self.ui.syncthing).
     local st_plugin = self.ui.syncthing
@@ -262,10 +265,83 @@ function AnkiReview:startSyncthing()
         if not st_plugin:isRunning() then
             logger.info("ankireview: starting Syncthing")
             st_plugin:start()
+            return true
         end
     else
         logger.warn("ankireview: Syncthing plugin not found; cannot start it")
     end
+    return false
+end
+
+--- True when every Syncthing folder (not just ours: Books shares this instance) is idle with nothing left to
+--- receive, and every connected device that shares it has all we have.
+local function allFoldersIdle(api, conns)
+    local folders = syncthingRequest(api, "GET", "/rest/config/folders")
+    if type(folders) ~= "table" then return false end
+    for _i, f in ipairs(folders) do
+        if not f.paused then
+            local id = f.id or ""
+            local status = syncthingRequest(api, "GET", "/rest/db/status?folder=" .. id)
+            if not status or status.state ~= "idle" or (tonumber(status.needFiles) or 0) > 0
+                    or (tonumber(status.needBytes) or 0) > 0 then
+                return false
+            end
+            for _j, d in ipairs(f.devices or {}) do
+                if d.deviceID and conns[d.deviceID] and conns[d.deviceID].connected then
+                    local remote = syncthingRequest(api, "GET",
+                        "/rest/db/completion?folder=" .. id .. "&device=" .. d.deviceID) or {}
+                    if (tonumber(remote.completion) or 100) < 100 then return false end
+                end
+            end
+        end
+    end
+    return true
+end
+
+-- The pending idle check that stops Syncthing. KOReader dofile()s this file again for every Reader and
+-- FileManager, so it lives in package.loaded: a check scheduled by an old instance must be found by the new one.
+local shared = package.loaded.ankireview_shared or {}
+package.loaded.ankireview_shared = shared
+
+--- Cancel a pending stopSyncthingWhenIdle(). Returns true if there was one (so "Sync with PC" started Syncthing).
+function AnkiReview:cancelSyncthingStop()
+    if shared.stop_watch then
+        UIManager:unschedule(shared.stop_watch)
+        shared.stop_watch = nil
+        return true
+    end
+    return false
+end
+
+--- Stop the Syncthing that "Sync with PC" started (saves battery and Wi-Fi) once a device is connected and all
+--- folders are idle, or once no device has connected for SYNC_FIND_PC_MAX since `since`. Leaves it running if
+--- folders are still busy after SYNC_STOP_MAX.
+function AnkiReview:stopSyncthingWhenIdle(api, since)
+    local st_plugin = self.ui.syncthing
+    -- stopPlugin() stops it without stop()'s "Syncthing stopped." popup (an e-ink refresh in the middle of reading)
+    if not (st_plugin and st_plugin.isRunning and (st_plugin.stopPlugin or st_plugin.stop)) then return end
+    self:cancelSyncthingStop()
+    since = since or socket.gettime()
+    local function check()
+        shared.stop_watch = nil
+        if not st_plugin:isRunning() then return end
+        local conns = (syncthingRequest(api, "GET", "/rest/system/connections") or {}).connections or {}
+        local connected = false
+        for _id, c in pairs(conns) do
+            if c.connected then connected = true end
+        end
+        local elapsed = socket.gettime() - since
+        if connected and allFoldersIdle(api, conns) or not connected and elapsed > SYNC_FIND_PC_MAX then
+            logger.info("ankireview: Syncthing has nothing left to sync; stopping it")
+            if st_plugin.stopPlugin then st_plugin:stopPlugin(false) else st_plugin:stop() end
+        elseif elapsed < SYNC_STOP_MAX then
+            shared.stop_watch = check
+            UIManager:scheduleIn(SYNC_STOP_POLL, check)
+        else
+            logger.info("ankireview: Syncthing folders still busy; leaving Syncthing running")
+        end
+    end
+    check()
 end
 
 --- Start Syncthing if needed (it doesn't autostart by default) and call fn() once its API answers.
@@ -301,18 +377,28 @@ function AnkiReview:syncNow()
         })
         return
     end
-    if self.sync then self.sync.stop() end
+    -- Did an earlier "Sync with PC" start Syncthing? Then this one owns it, and stops it when done.
+    local ours = false
+    if self.sync then
+        ours = self.sync.ours
+        self.sync.ours = false
+        self.sync.stop()
+    end
+    ours = self:cancelSyncthingStop() or ours
     local store = self:getStore()
     local function pending()
         local pack = store:loadPack()
         return pack and #store:pendingEntries(pack, store:loadAck()) or 0
     end
-    local sync = { started = socket.gettime(), answers = pending() }
+    local sync = { started = socket.gettime(), answers = pending(), ours = ours }
     self.sync = sync
 
+    -- Also when the user hides the message: if we started Syncthing, it is stopped once nothing is left to sync.
     function sync.stop()
+        if sync.stopped then return end
         sync.stopped = true
         UIManager:unschedule(sync.poll)
+        if sync.ours then self:stopSyncthingWhenIdle(api, sync.started) end
         if sync.msg then
             sync.msg.dismiss_callback = nil
             UIManager:close(sync.msg)
@@ -415,6 +501,7 @@ function AnkiReview:syncNow()
         self:showSyncSummary(sync.answers, waiting)
     end
 
+    if self:startSyncthing() then sync.ours = true end
     self:withSyncthing(api, show, fail, function()
         if sync.stopped then return end
         local code
