@@ -17,3 +17,12 @@ instead of waiting for the next interval. Waits while you review in Anki. Needs 
 **syncthing_config**: optional path to Syncthing's `config.xml` (or its folder). After writing, the add-on asks the
 local Syncthing to rescan the folder so it sends at once instead of after ~10 s. Empty = look in the standard
 locations; if none is found nothing happens.
+
+**kubuntu_mirror**: mirror this PC's Anki2 collection (crash-consistent SQLite snapshot + incremental media) to a
+remote Linux/Kubuntu host over SSH after each run, and pull any remote Kindle review logs from `kindle-inbox/` first.
+
+**kubuntu_hosts / kubuntu_user / kubuntu_remote_base**: SSH target list (tried in order, e.g. LAN cable, LAN Wi-Fi,
+Tailscale IP), SSH username, and remote base directory (e.g. `/mnt/ugreen-ssd/Anki`).
+
+**kubuntu_only_pack_writer**: when true (with `kubuntu_mirror: true`), let the always-on Kubuntu worker be the sole
+writer of `pack/` and `ack.json` in Syncthing so the PC and Kubuntu never race or create Syncthing conflict copies.

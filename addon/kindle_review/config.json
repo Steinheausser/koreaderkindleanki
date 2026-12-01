@@ -5,5 +5,10 @@
     "sync_after_import": true,
     "auto_interval_minutes": 10,
     "watch_reviews": true,
-    "syncthing_config": ""
+    "syncthing_config": "",
+    "kubuntu_mirror": false,
+    "kubuntu_hosts": ["192.168.1.200", "192.168.1.201", "100.122.93.46"],
+    "kubuntu_user": "rinnishakz",
+    "kubuntu_remote_base": "/mnt/ugreen-ssd/Anki",
+    "kubuntu_only_pack_writer": false
 }

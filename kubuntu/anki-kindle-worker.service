@@ -1,0 +1,14 @@
+[Unit]
+Description=Headless Anki Kindle Sync Worker (UGREEN SSD)
+After=network-online.target syncthing.service
+
+[Service]
+Type=simple
+ExecStart=/mnt/ugreen-ssd/Anki/venv/bin/python /mnt/ugreen-ssd/Anki/worker/worker.py
+WorkingDirectory=/mnt/ugreen-ssd/Anki/worker
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "addon"))
 from anki.collection import Collection  # noqa: E402
 from anki.scheduler.v3 import CardAnswer  # noqa: E402
 
-from kindle_review import common, export, importer, mathrender  # noqa: E402
+from kindle_review import common, export, importer, mathrender, packfmt  # noqa: E402
 
 VENDOR = os.path.join(HERE, "..", "addon", "kindle_review", "vendor")
 
@@ -71,30 +71,50 @@ class AddonTest(unittest.TestCase):
     def read_pack(self):
         return common.read_json(os.path.join(self.folder, "pack", "pack.json"))
 
-    def card_html(self, pack, rec):
-        """(q, a) of a card record, sliced out of the cards file by byte offset/length."""
-        with open(os.path.join(self.folder, "pack", pack["cards_file"]), "rb") as f:
-            blob = f.read()
-        return (blob[rec["qo"]:rec["qo"] + rec["ql"]].decode("utf-8"),
-                blob[rec["ao"]:rec["ao"] + rec["al"]].decode("utf-8"))
+    def read_state(self, pack):
+        import zlib
+        with open(os.path.join(self.folder, "pack", pack["state_file"]), "rb") as f:
+            raw = zlib.decompress(f.read())
+        self.assertEqual(len(raw), pack["state_raw_len"])
+        return json.loads(raw.decode("utf-8"))
 
-    def bins(self):
-        return sorted(n for n in os.listdir(os.path.join(self.folder, "pack")) if n.endswith(".bin"))
+    def state_cards(self, pack):
+        st = self.read_state(pack)
+        out = []
+        for row in st["cards"]:
+            cid, nid, did_i, mid_i, queue, ctype, left, due, lbl_i, blk, qo, ql, ao, al = row
+            out.append({
+                "cid": cid, "nid": nid, "did": st["dids"][did_i], "mid": st["mids"][mid_i],
+                "queue": queue, "type": ctype, "left": left, "due": due,
+                "labels": st["labels"][lbl_i] if lbl_i >= 0 else [],
+                "blk": blk, "qo": qo, "ql": ql, "ao": ao, "al": al,
+            })
+        return out
+
+    def card_html(self, pack, rec):
+        """(q, a) of a card record, sliced out of its deck's .zbin file."""
+        zname = pack["card_bundles"][str(rec["did"])]["file"]
+        return packfmt.read_zbin_card(
+            os.path.join(self.folder, "pack", zname),
+            rec["blk"], rec["qo"], rec["ql"], rec["ao"], rec["al"],
+        )
+
+    def zbins(self):
+        return sorted(n for n in os.listdir(os.path.join(self.folder, "pack")) if n.endswith(".zbin"))
 
     def test_export_pack(self):
         data = export.collect(self.col, days_ahead=4)
         stats = export.write_pack(self.col, data, self.folder, None, [])
         pack = common.read_json(os.path.join(self.folder, "pack", "pack.json"))
-        self.assertEqual(pack["format"], 2)
+        self.assertEqual(pack["format"], 3)
         self.assertEqual(stats["cards"], 5)  # 3 basic + 2 cloze
         self.assertEqual(pack["decks"]["1"]["learn_steps"], [60, 600])
-        for c in pack["cards"]:
-            self.assertNotIn("q", c)
-            self.assertNotIn("a", c)
-        cq = {c["cid"]: self.card_html(pack, c)[0] for c in pack["cards"]}
+        cards = self.state_cards(pack)
+        self.assertEqual(len(cards), 5)
+        cq = {c["cid"]: self.card_html(pack, c)[0] for c in cards}
         visible = [re.sub(r"<[^>]+>", "", q) for q in cq.values()]  # data-cloze attributes are never displayed
         self.assertTrue(any("mitochondria" not in v and "[...]" in v for v in visible))  # cloze hidden on front
-        plain = next(c for c in pack["cards"] if "plain" in cq[c["cid"]])
+        plain = next(c for c in cards if "plain" in cq[c["cid"]])
         pq, pa = self.card_html(pack, plain)
         self.assertNotIn("script", pq)
         self.assertNotIn("sound", pa)
@@ -104,7 +124,7 @@ class AddonTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.folder, ".stignore")))
 
     def test_cards_file_slices(self):
-        """q/a live in pack/cards-<pack_id>.bin; qo/ql/ao/al are byte offsets/lengths (not characters)."""
+        """q/a live in pack/cards-<did>-<hash8>.zbin; blk/qo/ql/ao/al slice each block."""
         basic = self.col.models.by_name("Basic")
         n = self.col.new_note(basic)
         n["Front"], n["Back"] = "Mass–energy équivalence 😀", "é — “quoted” 日本語"
@@ -113,21 +133,11 @@ class AddonTest(unittest.TestCase):
         expected = {c["cid"]: (c["q"], c["a"]) for c in data.cards}
         export.write_pack(self.col, data, self.folder, None, [])
         pack = self.read_pack()
-        self.assertEqual(self.bins(), [pack["cards_file"]])
-        self.assertEqual(pack["cards_file"], "cards-%s.bin" % pack["pack_id"])
-        with open(os.path.join(self.folder, "pack", pack["cards_file"]), "rb") as f:
-            blob = f.read()
-        pos = 0
-        for rec in pack["cards"]:  # q then a per card, in order, no separators
-            for k in ("qo", "ql", "ao", "al"):
-                self.assertIsInstance(rec[k], int)
-            self.assertEqual(rec["qo"], pos)
-            self.assertEqual(rec["ao"], rec["qo"] + rec["ql"])
-            pos = rec["ao"] + rec["al"]
-        self.assertEqual(pos, len(blob))
-        for rec in pack["cards"]:
+        self.assertEqual(self.zbins(), [pack["card_bundles"]["1"]["file"]])
+        cards = self.state_cards(pack)
+        for rec in cards:
             self.assertEqual(self.card_html(pack, rec), expected[rec["cid"]])
-        uni = next(r for r in pack["cards"] if "Mass–energy" in expected[r["cid"]][0])
+        uni = next(r for r in cards if "Mass–energy" in expected[r["cid"]][0])
         q, a = self.card_html(pack, uni)
         self.assertIn("équivalence", q)
         self.assertIn("é — “quoted” 日本語", a)
@@ -137,41 +147,49 @@ class AddonTest(unittest.TestCase):
 
     def test_old_cards_files_pruned(self):
         ids = []
-        for i in range(3):  # distinct applied ids, else identical packs are skipped as unchanged
+        basic = self.col.models.by_name("Basic")
+        n = self.col.get_note(self.col.get_card(self.new_cid("capital of France")).nid)
+        for i in range(3):
+            n["Back"] = "Paris %d" % i
+            self.col.update_note(n)
             data = export.collect(self.col, days_ahead=4)
             export.write_pack(self.col, data, self.folder, None, ["a-%d" % i])
             pack = self.read_pack()
-            ids.append(pack["cards_file"])
-            self.assertEqual(self.bins(), sorted(ids[-2:]))  # current + one previous
-            self.assertIn(pack["cards_file"], self.bins())
+            ids.append(pack["card_bundles"]["1"]["file"])
+            self.assertEqual(self.zbins(), sorted(ids[-2:]))  # current + one previous
         self.assertEqual(len(set(ids)), 3)
-        self.assertEqual(self.bins(), sorted(ids[1:]))
-        for stale in ("cards-1.bin", "cards-2.bin"):  # leftovers from older runs are removed too
+        self.assertEqual(self.zbins(), sorted(ids[1:]))
+        for stale in ("cards-1.bin", "cards-1-00000000.zbin"):
             open(os.path.join(self.folder, "pack", stale), "wb").close()
+        n["Back"] = "Paris 3"
+        self.col.update_note(n)
         data = export.collect(self.col, days_ahead=4)
         export.write_pack(self.col, data, self.folder, None, ["a-3"])
         pack = self.read_pack()
-        self.assertEqual(self.bins(), sorted([ids[2], pack["cards_file"]]))
+        self.assertEqual(self.zbins(), sorted([ids[2], pack["card_bundles"]["1"]["file"]]))
 
     def test_unchanged_export_is_skipped(self):
+        bcache = os.path.join(self.tmp, "bundle_cache.json")
         data = export.collect(self.col, days_ahead=4)
-        s1 = export.write_pack(self.col, data, self.folder, None, [])
+        s1 = export.write_pack(self.col, data, self.folder, None, [], bcache)
         self.assertFalse(s1["unchanged"])
         p1 = self.read_pack()
         self.assertEqual(len(p1["content_hash"]), 40)
-        bins, mtime = self.bins(), os.path.getmtime(os.path.join(self.folder, "pack", "pack.json"))
+        bins, mtime = self.zbins(), os.path.getmtime(os.path.join(self.folder, "pack", "pack.json"))
         time.sleep(0.02)
-        s2 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
+        s2 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [], bcache)
         self.assertTrue(s2["unchanged"])
         self.assertEqual(s2["cards"], s1["cards"])
         p2 = self.read_pack()
         self.assertEqual((p2["pack_id"], p2["generated_at"]), (p1["pack_id"], p1["generated_at"]))
-        self.assertEqual(self.bins(), bins)
+        self.assertEqual(self.zbins(), bins)
         self.assertEqual(os.path.getmtime(os.path.join(self.folder, "pack", "pack.json")), mtime)
-        # different applied ids -> different pack
-        s3 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, ["x-1"])
+        # different applied ids -> different pack, sticky zbin still reused
+        s3 = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, ["x-1"], bcache)
         self.assertFalse(s3["unchanged"])
-        self.assertNotEqual(self.read_pack()["pack_id"], p1["pack_id"])
+        p3 = self.read_pack()
+        self.assertNotEqual(p3["pack_id"], p1["pack_id"])
+        self.assertEqual(p3["card_bundles"]["1"]["file"], p1["card_bundles"]["1"]["file"])
 
     def test_changed_card_rewrites_pack(self):
         export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
@@ -185,19 +203,19 @@ class AddonTest(unittest.TestCase):
         p2 = self.read_pack()
         self.assertNotEqual(p2["pack_id"], p1["pack_id"])
         self.assertNotEqual(p2["content_hash"], p1["content_hash"])
-        rec = next(r for r in p2["cards"] if r["cid"] == cid)
+        rec = next(r for r in self.state_cards(p2) if r["cid"] == cid)
         self.assertIn("Paris, France", self.card_html(p2, rec)[1])
-        # and a missing cards file forces a rewrite even if the hash matches
-        os.remove(os.path.join(self.folder, "pack", p2["cards_file"]))
+        # and a missing zbin file forces a rewrite even if the hash matches
+        os.remove(os.path.join(self.folder, "pack", p2["card_bundles"]["1"]["file"]))
         s = export.write_pack(self.col, export.collect(self.col, days_ahead=4), self.folder, None, [])
         self.assertFalse(s["unchanged"])
-        self.assertIn(self.read_pack()["cards_file"], self.bins())
+        self.assertIn(self.read_pack()["card_bundles"]["1"]["file"], self.zbins())
 
     def test_ack_format_independent_of_pack_format(self):
         common.ensure_layout(self.folder)
         importer.write_ack(self.folder, self.ledger)
         self.assertEqual(common.read_json(os.path.join(self.folder, common.ACK_FILE))["format"], 1)
-        self.assertEqual(common.FORMAT, 2)
+        self.assertEqual(common.FORMAT, 3)
 
     def test_math_rendered(self):
         from aqt.qt import QApplication, Qt
@@ -209,13 +227,17 @@ class AddonTest(unittest.TestCase):
         self.assertEqual(n, 2)
         export.write_pack(self.col, data, self.folder, cache, [])
         pack = self.read_pack()
-        html = {c["cid"]: self.card_html(pack, c) for c in pack["cards"]}
+        html = {c["cid"]: self.card_html(pack, c) for c in self.state_cards(pack)}
         mc2 = next(h for h in html.values() if "energy" in h[0])
         self.assertIn('<img class="mj" src="math-', mc2[0])
         self.assertNotIn(r"\(", mc2[0])
         self.assertIn('<img class="mj" src="math-', mc2[1])  # block math on the back
-        svgs = [f for f in os.listdir(os.path.join(self.folder, "pack", "media")) if f.startswith("math-")]
-        self.assertEqual(len(svgs), 2)
+        # math SVGs live in .zpak bundles, not loose in pack/media
+        loose_svgs = [f for f in os.listdir(os.path.join(self.folder, "pack", "media")) if f.startswith("math-")]
+        self.assertEqual(loose_svgs, [])
+        self.assertEqual(len(pack["media_bundles"]), 1)
+        idx = packfmt.read_zpak_index(os.path.join(self.folder, "pack", pack["media_bundles"][0]["file"]))
+        self.assertEqual(len(idx), 2)
 
     def test_replay_matches_live(self):
         """Again, Good, Good on a new card via the importer == answering live on a copy."""

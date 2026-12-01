@@ -15,7 +15,7 @@ if mw is not None:  # not when the logic modules are imported by tests
     from aqt.qt import QAction, QFileSystemWatcher, QTimer
     from aqt.utils import showWarning, tooltip
 
-    from . import common, export, importer, mathrender, stnudge
+    from . import common, export, importer, kubuntu_sync, mathrender, stnudge
 
     ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
     USER_FILES = os.path.join(ADDON_DIR, "user_files")
@@ -60,6 +60,17 @@ if mw is not None:  # not when the logic modules are imported by tests
 
         def do_import(col) -> OpChanges:
             ledger = importer.Ledger(os.path.join(USER_FILES, "ledger.json"))
+            if cfg.get("kubuntu_mirror"):
+                try:
+                    hosts = cfg.get("kubuntu_hosts") or kubuntu_sync.DEFAULT_HOSTS
+                    user = cfg.get("kubuntu_user") or kubuntu_sync.DEFAULT_USER
+                    rbase = cfg.get("kubuntu_remote_base") or kubuntu_sync.DEFAULT_REMOTE_BASE
+                    host = kubuntu_sync.find_reachable_host(hosts)
+                    if host:
+                        kubuntu_sync.pull_kindle_inbox(
+                            os.path.join(folder, common.REVIEWS_DIR), host, user, rbase)
+                except Exception as e:
+                    print("kindle_review: pull kindle-inbox failed:", e)
 
             def backup() -> None:
                 col.create_backup(backup_folder=mw.pm.backupFolder(), force=True, wait_for_completion=True)
@@ -71,12 +82,49 @@ if mw is not None:  # not when the logic modules are imported by tests
             before = ack_state()
             res = importer.apply_entries(col, folder, ledger, backup)
             result["import"] = res
-            result["applied_ids"] = importer.write_ack(folder, ledger)
-            result["ack_changed"] = ack_state() != before
+            if cfg.get("kubuntu_mirror") and cfg.get("kubuntu_only_pack_writer"):
+                result["applied_ids"] = []
+                result["ack_changed"] = False
+            else:
+                result["applied_ids"] = importer.write_ack(folder, ledger)
+                result["ack_changed"] = ack_state() != before
             return OpChanges(card=True, study_queues=True, browser_table=True)
 
+        def _kick_kubuntu_mirror() -> None:
+            if not cfg.get("kubuntu_mirror"):
+                return
+            anki2_dir = mw.pm.base
+            profile = mw.pm.name or "User 1"
+            kubuntu_sync.mirror_async(
+                anki2_dir,
+                profile=profile,
+                hosts=cfg.get("kubuntu_hosts") or kubuntu_sync.DEFAULT_HOSTS,
+                user=cfg.get("kubuntu_user") or kubuntu_sync.DEFAULT_USER,
+                remote_base=cfg.get("kubuntu_remote_base") or kubuntu_sync.DEFAULT_REMOTE_BASE,
+                log_path=os.path.join(USER_FILES, "kubuntu_mirror.log"),
+            )
+
         def after_import(_changes) -> None:
-            QueryOp(parent=mw, op=lambda col: export.collect(col, int(cfg.get("days_ahead", 4))),
+            if cfg.get("kubuntu_mirror") and cfg.get("kubuntu_only_pack_writer"):
+                res: importer.ImportResult = result["import"]
+                _kick_kubuntu_mirror()
+                parts = []
+                if res.applied:
+                    parts.append("Kindle: %s applied in Anki" % _plural(res.applied, "answer"))
+                if res.skipped:
+                    reasons = "; ".join(sorted(set(res.skipped.values())))
+                    parts.append("%s skipped (%s)" % (
+                        _plural(len(res.skipped), "answer" if res.applied else "Kindle answer"), reasons))
+                if not parts:
+                    parts.append("Kindle: mirrored Anki to Kubuntu")
+                else:
+                    parts.append("mirroring to Kubuntu")
+                _done(" · ".join(parts), manual=manual, notable=bool(res.applied or res.skipped or res.errors))
+                if res.applied and cfg.get("sync_after_import", True) and mw.pm.sync_auth():
+                    mw.on_sync_button_clicked()
+                return
+            render_cache = export.RenderCache(os.path.join(USER_FILES, "render_cache.json"))
+            QueryOp(parent=mw, op=lambda col: export.collect(col, int(cfg.get("days_ahead", 4)), render_cache),
                     success=after_collect).failure(fail).run_in_background()
 
         def after_collect(data) -> None:
@@ -87,11 +135,13 @@ if mw is not None:  # not when the logic modules are imported by tests
                 _state["renderer"].render_missing(export.all_math(data), cache)
             except Exception as e:  # math stays as TeX source on the Kindle
                 result["math_error"] = str(e)
+            bundle_cache_path = os.path.join(USER_FILES, "bundle_cache.json")
             QueryOp(parent=mw,
-                    op=lambda col: export.write_pack(col, data, folder, cache, result["applied_ids"]),
+                    op=lambda col: export.write_pack(col, data, folder, cache, result["applied_ids"], bundle_cache_path),
                     success=after_write).failure(fail).run_in_background()
 
         def after_write(stats) -> None:
+            _kick_kubuntu_mirror()
             res: importer.ImportResult = result["import"]
             if not stats.get("unchanged") or stats.get("media_copied") or result.get("ack_changed"):
                 stnudge.nudge(folder, str(cfg.get("syncthing_config") or ""))  # send now, not after ~10 s

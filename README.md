@@ -15,7 +15,8 @@ Anki Desktop does the real scheduling: the Kindle only records which button you 
 add-on replays those answers through Anki's scheduler (SM-2 or FSRS, whatever your decks use).
 
 Also included: [`kindle-mtp-fix/`](#bonus-usb-file-transfer-mtp-while-koreader-runs), a fix that lets
-newer (MTP) Kindles keep USB file transfer working while KOReader is running.
+newer (MTP) Kindles keep USB file transfer working while KOReader is running, and
+[`kindle-autostart/`](#bonus-start-koreader-on-boot), which starts KOReader on every boot.
 
 ## What you need
 - **A jailbroken Kindle with [KOReader](https://koreader.rocks/)**. Developed on a Kindle Basic (FW 5.18) with
@@ -189,6 +190,26 @@ How it works:
 
 To install them, copy both files to `/mnt/us/koreader/patches/` and restart KOReader. To remove all ads,
 including after a reboot, remove Special Offers from the device in your Amazon account instead.
+
+## Bonus: start KOReader on boot
+[`kindle-autostart/`](kindle-autostart) makes the Kindle open KOReader by itself after every boot, so a
+reboot or a crash that restarts the device lands you back in KOReader.
+
+How it works:
+- An upstart job (`/etc/upstart/koreader-autostart.conf`) runs once the stock UI has started. It waits about
+  20 seconds for the home screen to settle, then runs `documents/KOReader.sh`, the same launcher as the library
+  icon. The MTP fix above therefore still applies.
+- Only boot is hooked. *Exit* in KOReader's menu leaves you in the stock UI until the next reboot, and
+  *Restart KOReader* works as usual.
+- To skip autostart without uninstalling, create an empty file `/mnt/us/koreader-no-autostart` (over USB
+  works). The last boot's output is in `/tmp/koreader-autostart.log`.
+
+To install it, copy the folder to the Kindle and run `sh install-autostart.sh` as root over SSH;
+`sh uninstall-autostart.sh` removes it. The job lives on the root filesystem, so a firmware update removes it.
+Run the installer again afterwards.
+
+Use it at your own risk: it adds a boot job on a jailbroken device. If KOReader fails to start, the Kindle still
+boots to the stock UI.
 
 ## License
 MathJax (`addon/kindle_review/vendor/`) is Apache-2.0; see its license file.

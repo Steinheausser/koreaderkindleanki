@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 
-FORMAT = 2  # pack.json format; cards' HTML lives in pack/cards-<pack_id>.bin (see export.write_pack)
+FORMAT = 3  # pack.json format; state.zlib + per-deck *.zbin + math-*.zpak (see packfmt.py)
 ACK_FORMAT = 1  # ack.json format: independent of the pack format
 CARDS_PREFIX = "cards-"
 CARDS_SUFFIX = ".bin"
